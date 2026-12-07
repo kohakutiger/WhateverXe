@@ -6327,6 +6327,7 @@ static bool wrapDPVRate(void *self,uint32_t a,uint32_t b,uint32_t c,uint32_t d) 
  hdaFmtPublish();return r;
 }
 static mach_vm_address_t orgEngPStart;
+static uint32_t hdaPlay[37+4*5+1];
 static void hdaPlaySnapshot(uint32_t ret);
 static void hdaBindStreamingPin();
 static uint32_t wrapEngPStart(void *self) {
@@ -6335,7 +6336,7 @@ static uint32_t wrapEngPStart(void *self) {
  const char *cls=obj && obj->getMetaClass() ? obj->getMetaClass()->getClassName() : nullptr;
  const bool isDisplayEngine=cls && (strstr(cls,"DP") || strstr(cls,"HDMI"));
  if(!r && isDisplayEngine) {hdaAssertAllPins();hdaBindStreamingPin();}
- if(isDisplayEngine && checkKernelArgument("-wex-hda-probe"))hdaPlaySnapshot(r);
+ if(isDisplayEngine && (checkKernelArgument("-wex-hda-probe") || (hdaHdmiAudio() && hdaPlay[0]<2)))hdaPlaySnapshot(r);
  return r;
 }
 static mach_vm_address_t orgDPAddSrc;
@@ -6376,10 +6377,10 @@ static uint32_t hdaPinRoute[13];
 static bool hdaCodecSet(uint32_t nid,uint32_t verb,uint32_t payload) {
  uint32_t resp=0;
  // SET verbs used only by the stream binding below (Linux hdmi_init_pin / hdmi_setup_audio_infoframe):
- // 0x701 connection select, 0x707 pin widget control, 0x3B0 amp gain/mute (verb 3, payload 0xB0xx),
- // 0x72D converter channel count, 0x734 ASP channel map, 0x730/0x731/0x732 DIP index/data/transmit,
- // 0x781 Intel vendor enable-all-pins (re-assert after codec power loss).
- switch(verb){case 0x701:case 0x707:case 0x3B0:case 0x72D:case 0x734:case 0x730:case 0x731:case 0x732:case 0x781:break;default:return false;}
+ // 0x701 connection select, 0x705 power state (D0), 0x707 pin widget control, 0x70D digital convert enable,
+ // 0x3B0 amp gain/mute (verb 3, payload 0xB0xx), 0x72D converter channel count, 0x734 ASP channel map,
+ // 0x735 device select, 0x730/0x731/0x732 DIP index/data/transmit, 0x781 Intel vendor enable-all-pins.
+ switch(verb){case 0x701:case 0x705:case 0x707:case 0x70D:case 0x3B0:case 0x72D:case 0x734:case 0x735:case 0x730:case 0x731:case 0x732:case 0x781:break;default:return false;}
  if(!hdaExecCmdFn)return false;
  IOService *controller=nullptr;
  if(auto match=IOService::serviceMatching("AppleHDAController")) {
@@ -6414,6 +6415,13 @@ static void hdaBindStreamingPin() {
  for(uint32_t i=0;i<4 && i<(len&0x7F);i++)if(((list>>(8*i))&0xFF)==cvt)index=i;
  hdaPinRoute[1]=pin;hdaPinRoute[2]=cvt;hdaPinRoute[3]=index;
  if(index==0xFF) {hdaPinRoute[7]=4;return;}
+ // Wake AFG, converter, and pin to D0; ensure converter DIGEN and pin device entry 0.
+ hdaCodecSet(0x01,0x705,0x00);
+ hdaCodecSet(cvt,0x705,0x00);
+ hdaCodecSet(pin,0x705,0x00);
+ uint32_t dig=0;
+ if(hdaCodecGet(cvt,0xF0D,0,dig) && !(dig&1))hdaCodecSet(cvt,0x70D,(dig|1)&0xFF);
+ hdaCodecSet(pin,0x735,0x00);
  uint32_t ctl=0;hdaCodecGet(pin,0xF07,0,ctl);hdaPinRoute[4]=ctl;
  hdaCodecSet(pin,0x701,index);
  hdaCodecSet(pin,0x707,(ctl|0x40)&0xFF);
@@ -6521,7 +6529,6 @@ static void hdaRecordValidEDIDEntry(void *head) {
  r[2]=vld;
  IORegistryEntry::getRegistryRoot()->setProperty("WEXHDAValidEDIDEntry",hdaValidEntry,sizeof(hdaValidEntry));
 }
-static uint32_t hdaPlay[37+4*5];
 static void hdaPlaySnapshot(uint32_t ret) {
  if(hdaPlay[0]>=8)return;
  hdaPlay[0]++;hdaPlay[1]=ret;
@@ -6530,13 +6537,13 @@ static void hdaPlaySnapshot(uint32_t ret) {
   auto e=hdaPlay+2+i*4;
   hdaCodecGet(cvts[i],0xF06,0,e[0]);hdaCodecGet(cvts[i],0xA00,0,e[1]);hdaCodecGet(cvts[i],0xF0D,0,e[2]);hdaCodecGet(cvts[i],0xF05,0,e[3]);
  }
- static constexpr uint32_t pins[2] {0x0D,0x0B};
+ static constexpr uint32_t pins[2] {0x06,0x0B};
  for(uint32_t i=0;i<2;i++) {
   auto e=hdaPlay+18+i*6;
   hdaCodecGet(pins[i],0xF01,0,e[0]);hdaCodecGet(pins[i],0xF07,0,e[1]);hdaCodecGet(pins[i],0xF05,0,e[2]);
   hdaCodecGet(pins[i],0xF09,0,e[3]);hdaCodecGet(pins[i],0xF00,0x0E,e[4]);hdaCodecGet(pins[i],0xF02,0,e[5]);
  }
- // display engine audio registers (transcoder B carries the external display on the 9720)
+ // display engine audio registers (transcoder B carries the external display)
  if(auto match=IOService::serviceMatching("AppleIntelFramebuffer")) {
   if(auto it=IOService::getMatchingServices(match)) {
    IOPCIDevice *pci=nullptr;
@@ -6547,7 +6554,7 @@ static void hdaPlaySnapshot(uint32_t ret) {
      auto b=reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
      auto r32=[&](uint32_t o){return *reinterpret_cast<volatile uint32_t *>(b+o);};
      hdaPlay[30]=r32(0x650C0);hdaPlay[31]=r32(0x65100);hdaPlay[32]=r32(0x65128);hdaPlay[33]=r32(0x651B4);
-     hdaPlay[34]=r32(0x61400);hdaPlay[35]=r32(0x48414);
+     hdaPlay[34]=r32(0x61400);hdaPlay[35]=r32(0x48414);hdaPlay[57]=r32(0x61200);
     }
     map->release();
    }
@@ -6567,7 +6574,7 @@ static void hdaPlaySnapshot(uint32_t ret) {
      const uint32_t sd=0x80+0x20*(iss+i);auto e=hdaPlay+37+i*5;
      e[0]=r32(sd);e[1]=r32(sd+0x04);e[3]=r32(sd+0x08);e[4]=*reinterpret_cast<volatile uint16_t *>(b+sd+0x12);
     }
-    IOSleep(50);
+    IOSleep(20);
     for(uint32_t i=0;i<oss && i<4;i++)hdaPlay[37+i*5+2]=r32(0x80+0x20*(iss+i)+0x04);
    }
    map->release();
